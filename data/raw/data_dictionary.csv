@@ -1,0 +1,28 @@
+column,type,description,role
+sample_id,text,Original ALL sample identifier prefixed with ALL_ to preserve leading zeros,identifier
+subtype,category,BCR_ABL means BCR/ABL; NEG means no listed molecular abnormality in the source annotation,outcome
+ABL1,numeric,RMA-normalized log2 expression measured by probe 1635_at,predictor
+BCR,numeric,RMA-normalized log2 expression measured by probe 1333_f_at,predictor
+STAT5A,numeric,RMA-normalized log2 expression measured by probe 40458_at,predictor
+STAT5B,numeric,RMA-normalized log2 expression measured by probe 33869_at,predictor
+JAK2,numeric,RMA-normalized log2 expression measured by probe 37468_at,predictor
+CRKL,numeric,RMA-normalized log2 expression measured by probe 33524_at,predictor
+PTPN6,numeric,RMA-normalized log2 expression measured by probe 794_at,predictor
+SOCS1,numeric,RMA-normalized log2 expression measured by probe 41592_at,predictor
+SOCS3,numeric,RMA-normalized log2 expression measured by probe 40968_at,predictor
+PIM1,numeric,RMA-normalized log2 expression measured by probe 1779_s_at,predictor
+MYC,numeric,RMA-normalized log2 expression measured by probe 1827_s_at,predictor
+BCL2,numeric,RMA-normalized log2 expression measured by probe 1847_s_at,predictor
+BCL2L1,numeric,RMA-normalized log2 expression measured by probe 1615_at,predictor
+BAX,numeric,RMA-normalized log2 expression measured by probe 1997_s_at,predictor
+CCND2,numeric,RMA-normalized log2 expression measured by probe 1983_at,predictor
+CDKN1B,numeric,RMA-normalized log2 expression measured by probe 2034_s_at,predictor
+IKZF1,numeric,RMA-normalized log2 expression measured by probe 40007_at,predictor
+PAX5,numeric,RMA-normalized log2 expression measured by probe 34620_at,predictor
+IL7R,numeric,RMA-normalized log2 expression measured by probe 1370_at,predictor
+SYK,numeric,RMA-normalized log2 expression measured by probe 1630_s_at,predictor
+CD19,numeric,RMA-normalized log2 expression measured by probe 1096_g_at,predictor
+CD22,numeric,RMA-normalized log2 expression measured by probe 38521_at,predictor
+CD79A,numeric,RMA-normalized log2 expression measured by probe 38017_at,predictor
+MS4A1,numeric,RMA-normalized log2 expression measured by probe 40749_at,predictor
+CD3D,numeric,RMA-normalized log2 expression measured by probe 38319_at,predictor

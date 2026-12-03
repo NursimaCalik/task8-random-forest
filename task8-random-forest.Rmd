@@ -1,0 +1,478 @@
+---
+title: "task8-random-forest"
+author: "Nursima Çalık"
+date: "2026-11-26"
+output: html_document
+---
+
+## 1. Check the Input and Define the Prediction Task
+The dataset consists of 79 samples and 27 columns including a sample ID, a subtype column, and 25 gene expression features. The dimensions, column names, data types, missing values, and duplicate sample IDs were checked. No missing values or duplicate sample IDs were found. The dataset contains 42 NEG and 37 BCR_ABL samples, so the two classes are relatively balanced. The subtype column was converted to a factor with NEG as the first level and BCR_ABL as the second level.
+
+Each sample represents a patient with B-cell acute lymphoblastic leukemia (ALL). The expression values of 25 genes were used as predictors and the leukemia subtype was defined as the outcome. BCR_ABL was selected as the positive class and NEG as the negative class throughout the study. The aim is to predict the subtype of a new B-cell ALL sample using the expression values of the same 25 genes. The sample ID was not used as a predictor because it only identifies the sample and does not provide biological information about its subtype. Both groups consist of ALL patients, so the aim is to distinguish between the two subtypes rather than between healthy and diseased individuals.
+```{r, warning=FALSE, message=FALSE}
+library(dplyr)
+library(ggplot2)
+library(reshape2)
+library(ggpubr)
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+library(caret)
+library(yardstick)
+library(tidyr)
+data <- read.csv("data/raw/expression_matrix.csv", header = TRUE)
+dim(data)
+str(data)
+sum(is.na(data))
+sum(duplicated(data$sample_id))
+table(data$subtype)
+data$subtype <- factor(data$subtype, levels = c("NEG", "BCR_ABL"))
+```
+
+## 2. Make and save the test split
+The dataset was divided into training and test sets using stratified sampling to preserve similar class proportions in both sets. Seed 42 was used to make the split reproducible. The training set contained 58 samples (31 NEG and 27 BCR_ABL) while the test set contained 21 samples (11 NEG and 10 BCR_ABL). It was confirmed that no sample ID appeared in both sets. A table that showed the assignment of each sample was created and saved. The test set was kept separate until the final evaluation and no new split was created.
+
+Boxplots and density plots were created using only the training set to explore the expression distributions of four genes: STAT5A, MYC, BAX, and CD19. The expression distributions of STAT5A and MYC were quite similar between the two subtypes. For BAX and CD19, slightly higher expression values were observed in the BCR_ABL group. However, the distributions of both subtypes overlapped for all four genes. These observations suggest that some genes can provide useful information for distinguishing between the two subtypes but no clear separation was observed using these genes individually. The plots were used only for exploratory analysis and the original panel of 25 genes was kept unchanged.
+```{r}
+set.seed(42)
+train_index <- unlist(lapply(
+  split(seq_len(nrow(data)), data$subtype),
+  function(i) sample(i, floor(0.75 * length(i)))
+))
+train <- data[train_index, ]
+test <- data[-train_index, ]
+table(train$subtype)
+table(test$subtype)
+sum(train$sample_id %in% test$sample_id)
+
+assignment_table <- data.frame(sample_id = data$sample_id)
+assignment_table <- assignment_table %>% mutate(assignment= ifelse(data$sample_id %in% train$sample_id, "train", "test"))
+sum(duplicated(assignment_table$sample_id))
+write.csv(assignment_table, "results/assignment_table.csv")
+
+train_melt <- melt(train, id.vars = "subtype", measure.vars = c("STAT5A", "MYC", "BAX", "CD19"))
+ggplot(data = train_melt, mapping = aes(x= subtype, y = value, color = variable))+
+  geom_boxplot(outlier.shape = NA)+
+  geom_jitter(position = position_jitterdodge(jitter.width = 0.5, dodge.width = 0.7,
+                                              jitter.height = 0))+
+  labs(title = "Distribution of RMA-Normalized Log2 Microarray Intensities For Selected Genes", x = "Subtypes", y = "RMA-normalized log2 microarray intensities")+
+  theme_minimal()
+
+a <- ggplot(data = train, mapping = aes(x = STAT5A, group = subtype, fill = subtype))+
+  geom_density(alpha = 0.3)+
+  labs(title = "STAT5A Expression by Subtype", x="RMA-normalized log2 expression", y = "Density")+
+  theme_minimal()
+b <- ggplot(data = train, mapping = aes(x = MYC, group = subtype, fill = subtype))+
+  geom_density(alpha = 0.3)+
+  labs(title = "MYC Expression by Subtype", x="RMA-normalized log2 expression", y = "Density")+
+  theme_minimal()
+c <- ggplot(data = train, mapping = aes(x = BAX, group = subtype, fill = subtype))+
+  geom_density(alpha = 0.3)+
+  labs(title = "BAX Expression by Subtype", x="RMA-normalized log2 expression", y = "Density")+
+  theme_minimal()
+d <- ggplot(data = train, mapping = aes(x = CD19, group = subtype, fill = subtype))+
+  geom_density(alpha = 0.3)+
+  labs(title = "CD19 Expression by Subtype", x="RMA-normalized log2 expression", y = "Density")+
+  theme_minimal()
+ggarrange(a, b, c, d, labels = c("A","B","C","D"), ncol =2, nrow =2) 
+```
+
+## 3. Set up a baseline and two models
+The NEG class was identified as the majority class in the training set. Therefore, all samples were classified as NEG by the baseline without using any gene expression data. Both the decision tree and random forest models were trained using the same 58 training samples and 25 gene expression features. The required model parameters were used and kept unchanged throughout the study. Seed 42 was set before training the random forest to make the results reproducible.
+
+The first split in the decision tree was based on ABL1 expression, followed by further splits based on BAX and MS4A1. Although all 25 genes were provided as predictors, only these three genes were used in the splits of the fitted tree. Each sample follows a single path through the tree based on its gene expression values. The predicted probability of BCR_ABL is based on the proportion of BCR_ABL training samples in the final node.
+
+The random forest consists of 500 decision trees trained using bootstrap samples. Unlike a single decision tree, the random forest combines predictions from multiple trees. Each tree predicts a class and the probability of BCR_ABL is calculated based on the proportion of trees that predict this class. In the random forest error rate plot, the overall error rate decreased and became more stable as the number of trees increased. After approximately 300 trees, the error rate remained around 22%.
+
+Both models were used to predict the probability of BCR_ABL for each sample, not just its class. It was confirmed that all probability values were between zero and one.
+```{r, message=FALSE}
+baseline_predic_train <- rep(names(which.max(table(train$subtype))), nrow(train))
+
+tree_train <- rpart(subtype ~ . -sample_id, data = train, method="class", control = rpart.control(minsplit = 10, minbucket = 5, cp = 0, xval = 0, maxdepth = 3))
+rpart.plot(tree_train, main = "Decision Tree for Genes")
+png(filename = "results/tree_decision_train.png")
+rpart.plot(tree_train, main = "Decision Tree for Genes")
+dev.off()
+
+set.seed(42)
+randomFor_predic_train <- randomForest(subtype ~ . -sample_id, data = train, ntree = 500 ,mtry =5, nodesize = 5, replace = TRUE)
+plot(randomFor_predic_train, main = "Random Forest Error Rates")
+
+prediction_tree <- predict(tree_train, type = "prob")
+prediction_tree_BCR <- prediction_tree[ ,c("BCR_ABL")]
+between(prediction_tree_BCR, 0, 1)
+prediction_rf <- predict(randomFor_predic_train, newdata = train, type = "prob")
+all(prediction_rf >= 0 & prediction_rf <= 1)
+prediction_rf_BCR <- prediction_rf[ ,c("BCR_ABL")]
+```
+
+## 4. Compare models with cross-validation on the training set
+Stratified five-fold cross-validation was used to create five folds with similar class proportions. The same folds were used for both models to ensure a fair comparison. Seed 43 was set to make the fold assignment reproducible. In each iteration, the models were trained on four folds and the remaining fold was used for validation. This process was repeated five times using a for loop. As a result, one out-of-fold probability was obtained for each training sample from each model. The test set was not used at this stage to keep it independent for the final evaluation.
+
+As required, BCR_ABL was defined as the positive class and NEG as the negative class. The predicted probabilities of BCR_ABL were used for both models. Performance metrics such as sensitivity and precision were also calculated with BCR_ABL as the positive class.
+
+The ROC curve shows the relationship between sensitivity and the false positive rate at different thresholds. A higher ROC-AUC value indicates a better ability to distinguish between positive and negative classes. Based on the cross-validation results, the random forest model achieved a slightly higher ROC-AUC (0.8967) than the decision tree model (0.8405). This suggests that the random forest was better at distinguishing between BCR_ABL and NEG samples overall. However, this does not necessarily mean that the random forest performs better at every individual threshold.
+
+Precision shows how many of the samples predicted as positive are actually positive while recall shows how many of the actual positive samples are correctly identified. The PR curve helps us understand the relationship between these two metrics at different thresholds. It complements the ROC curve by focusing more directly on the performance of the model in predicting the positive class. The random forest model achieved a higher PR-AUC (0.8925) than the decision tree model (0.7820) and the difference between the models was larger than the difference in their ROC-AUC values. Since the two classes are relatively balanced in this dataset, we can not assume that the PR curve is more informative than the ROC curve. Instead, both curves provide complementary information about model performance.
+
+AUC metrics evaluate the predicted probabilities across different thresholds and summarize the overall performance of a model in a single value. In contrast, threshold-dependent metrics require a specific threshold to be selected first. Based on this threshold, the predicted probabilities are converted into positive or negative class predictions. Then metrics such as accuracy, sensitivity, specificity, precision, and F1 score are calculated using these class predictions. Therefore, a model with a higher AUC value may have lower accuracy or sensitivity at a particular threshold.
+
+Decreasing the threshold makes it easier for both models to classify samples as BCR_ABL. This can reduce the number of false negatives but can also increase the number of false positives. This effect was more noticeable in the random forest model. At a threshold of 0.3, the random forest correctly identified 26 out of 27 positive samples but produced 22 false positives. When the threshold was increased to 0.7, the number of false positives decreased to zero, while the number of false negatives increased to 18. The decision tree was less affected by threshold changes and gave the same results at thresholds of 0.3 and 0.5. These results show that reducing one type of error can increase the other.
+
+Based on the cross-validation results, I selected the random forest model with a threshold of 0.5. The random forest achieved higher ROC-AUC and PR-AUC values than the decision tree. At a threshold of 0.5, it also achieved the highest accuracy (82.8%) and an F1 score of 0.80. I preferred to reduce false positive predictions while still identifying a reasonable number of positive samples. Although a threshold of 0.3 provided higher sensitivity, it produced too many false positives. On the other hand, a threshold of 0.7 missed too many positive samples. SO, I considered that 0.5 provided a reasonable compromise between these two types of errors, although some positive samples were missed. This model and threshold were selected before evaluating the test set and will not be changed based on the test results.
+```{r}
+set.seed(43)
+fold_list <- createFolds(train$subtype, k=5, list = TRUE, returnTrain = FALSE)
+lengths(fold_list)
+fold1 <- fold_list[[1]]
+fold2 <- fold_list[[2]]
+fold3 <- fold_list[[3]]
+fold4 <- fold_list[[4]]
+fold5 <- fold_list[[5]]
+
+all_folds <- unlist(fold_list)
+length(all_folds)
+sum(duplicated(all_folds))
+setequal(all_folds, 1:nrow(train))
+
+train_fold1 <- train[fold1, ]
+table(train_fold1$subtype)
+train_fold2 <- train[fold2, ]
+table(train_fold2$subtype)
+train_fold3 <- train[fold3, ]
+table(train_fold3$subtype)
+train_fold4 <- train[fold4, ]
+table(train_fold4$subtype)
+train_fold5 <- train[fold5, ]
+table(train_fold5$subtype)
+
+a <- select(train_fold1, 1:2) %>% mutate(fold = "Fold1")
+b <- select(train_fold2, 1:2) %>% mutate(fold = "Fold2")
+c <- select(train_fold3, 1:2) %>% mutate(fold = "Fold3")
+d <- select(train_fold4, 1:2) %>% mutate(fold = "Fold4")
+e <- select(train_fold5, 1:2) %>% mutate(fold = "Fold5")  
+fold_assignment_table <- bind_rows(a, b, c, d, e)
+write.csv(fold_assignment_table, file = "results/Fold_Assignment_Table.csv")
+
+tree_oof <- list()
+rf_oof <- list()
+
+for (i in seq_along(fold_list)) {
+ fold_indices <- fold_list[[i]]
+ cv_validation <- train[fold_indices, ]
+ cv_train <- train[-fold_indices, ]
+ cv_train <- subset(cv_train, select = -c(sample_id))
+ cv_validation <- subset(cv_validation, select = -c(sample_id))
+ 
+ cv_train_tree <- rpart(subtype ~ . , data = cv_train, method="class", control = rpart.control(minsplit = 10, minbucket = 5, cp = 0, xval = 0, maxdepth = 3))
+ cv_train_tree_predic <- predict(cv_train_tree, newdata = cv_validation,type = "prob")
+ cv_train_BCR_prob_tree <- cv_train_tree_predic[ ,c("BCR_ABL")]
+
+ set.seed(42)
+ cv_train_rf <- randomForest(subtype ~ . , data = cv_train, ntree = 500 ,mtry =5, nodesize = 5, replace = TRUE)
+ cv_train_rf_predic <- predict(cv_train_rf, newdata = cv_validation, type = "prob")
+ cv_train_BCR_prob_rf <- cv_train_rf_predic[ ,c("BCR_ABL")]
+ 
+ tree_oof[[i]] <- cv_train_BCR_prob_tree
+ rf_oof[[i]] <- cv_train_BCR_prob_rf
+}
+
+tree_oof_comb <- unlist(tree_oof)
+rf_oof_comb <- unlist(rf_oof)
+all(tree_oof_comb >= 0 & tree_oof_comb <= 1)
+all(rf_oof_comb >= 0 & rf_oof_comb <= 1)
+combined_fold_assignment_table <- fold_assignment_table %>% mutate(tree_prob = tree_oof_comb, rf_prob = rf_oof_comb)
+identical(train$sample_id[all_folds], combined_fold_assignment_table$sample_id)
+write.csv(combined_fold_assignment_table, file = "results/Out-of-fold_prediction_table.csv") 
+
+roc_tree <- roc_curve(combined_fold_assignment_table, subtype, tree_prob, event_level="second")
+roc_rf <- roc_curve(combined_fold_assignment_table, subtype, rf_prob, event_level="second")
+roc_tree <- roc_tree %>% mutate(model = "decision tree")
+roc_rf <- roc_rf %>% mutate(model = "random forest")
+comb_roc <- bind_rows(roc_tree, roc_rf)
+ggplot(data = comb_roc, mapping = aes(x = (1-specificity), y= sensitivity))+
+  geom_path(aes(colour = model))+
+  geom_abline(intercept = 0, slope = 1)+
+  labs(title = "Cross-Validation ROC Curve", x= "False Positive Rate (1-Specificity)", y= "True Positive Rate (Sensitivity)")+
+  theme_minimal()
+tree_roc_auc <- roc_auc(combined_fold_assignment_table, subtype, tree_prob ,event_level = "second")
+rf_roc_auc <- roc_auc(combined_fold_assignment_table, subtype, rf_prob ,event_level = "second")
+tree_roc_auc
+rf_roc_auc
+
+tree_pr <- pr_curve(combined_fold_assignment_table, subtype, tree_prob, event_level = "second")
+rf_pr <- pr_curve(combined_fold_assignment_table, subtype, rf_prob, event_level = "second")
+tree_pr <- tree_pr %>% mutate(model = "decision tree")
+rf_pr <- rf_pr %>% mutate(model = "random forest")
+comb_pr <- bind_rows(tree_pr, rf_pr)
+ggplot(data = comb_pr, mapping= aes(x =recall, y = precision))+
+  geom_path(aes(colour = model))+
+  labs(title = "Cross-Validation Precision-Recall Curves", x = "recall", y ="precision")+
+  theme_minimal()
+tree_pr_auc <- pr_auc(combined_fold_assignment_table, subtype, tree_prob, event_level = "second")
+rf_pr_auc <- pr_auc(combined_fold_assignment_table, subtype, rf_prob, event_level = "second")
+tree_pr_auc
+rf_pr_auc
+
+fold_assignment_table_thr <- combined_fold_assignment_table %>% mutate(tree_pred_03 = ifelse(combined_fold_assignment_table$tree_prob >= 0.3, "BCR_ABL", "NEG"))
+fold_assignment_table_thr <- fold_assignment_table_thr %>% mutate(tree_pred_05 = ifelse(combined_fold_assignment_table$tree_prob >= 0.5, "BCR_ABL", "NEG"))
+fold_assignment_table_thr <- fold_assignment_table_thr %>% mutate(tree_pred_07 = ifelse(combined_fold_assignment_table$tree_prob >= 0.7, "BCR_ABL", "NEG"))
+fold_assignment_table_thr <- fold_assignment_table_thr %>% mutate(rf_pred_03 = ifelse(combined_fold_assignment_table$rf_prob >= 0.3, "BCR_ABL", "NEG"))
+fold_assignment_table_thr <- fold_assignment_table_thr %>% mutate(rf_pred_05 = ifelse(combined_fold_assignment_table$rf_prob >= 0.5, "BCR_ABL", "NEG"))
+fold_assignment_table_thr <- fold_assignment_table_thr %>% mutate(rf_pred_07 = ifelse(combined_fold_assignment_table$rf_prob >= 0.7, "BCR_ABL", "NEG"))
+
+fold_assignment_table_thr[ ,6:11] <- lapply(fold_assignment_table_thr[ ,6:11], factor, levels = c("NEG", "BCR_ABL"))
+
+multi_metric <- metric_set(accuracy, sensitivity, specificity, precision, f_meas)
+tree_metrics_03 <- multi_metric(fold_assignment_table_thr, subtype, estimate = tree_pred_03, event_level = "second")
+tree_metrics_05 <- multi_metric(fold_assignment_table_thr, subtype, estimate = tree_pred_05, event_level = "second")
+tree_metrics_07 <- multi_metric(fold_assignment_table_thr, subtype, estimate = tree_pred_07, event_level = "second")
+rf_metrics_03 <- multi_metric(fold_assignment_table_thr, subtype, estimate = rf_pred_03, event_level = "second")
+rf_metrics_05 <- multi_metric(fold_assignment_table_thr, subtype, estimate = rf_pred_05, event_level = "second")
+rf_metrics_07 <- multi_metric(fold_assignment_table_thr, subtype, estimate = rf_pred_07, event_level = "second")
+
+tree_cm_03 <- conf_mat(fold_assignment_table_thr, subtype, tree_pred_03)
+tree_cm_05 <- conf_mat(fold_assignment_table_thr, subtype, tree_pred_05)
+tree_cm_07 <- conf_mat(fold_assignment_table_thr, subtype, tree_pred_07)
+rf_cm_03 <- conf_mat(fold_assignment_table_thr, subtype, rf_pred_03)
+rf_cm_05 <- conf_mat(fold_assignment_table_thr, subtype, rf_pred_05)
+rf_cm_07 <- conf_mat(fold_assignment_table_thr, subtype, rf_pred_07)
+
+tree_metrics_03 <- tree_metrics_03 %>% mutate(model = "decision tree", threshold = "0.3")
+tree_metrics_05 <- tree_metrics_05 %>% mutate(model = "decision tree", threshold = "0.5")
+tree_metrics_07 <- tree_metrics_07 %>% mutate(model = "decision tree", threshold = "0.7")
+rf_metrics_03 <- rf_metrics_03 %>% mutate(model = "random forest", threshold = "0.3")
+rf_metrics_05 <- rf_metrics_05 %>% mutate(model = "random forest", threshold = "0.5")
+rf_metrics_07 <- rf_metrics_07 %>% mutate(model = "random forest", threshold = "0.7")
+cv_metrics_summary <- bind_rows(tree_metrics_03, tree_metrics_05, tree_metrics_07, rf_metrics_03, rf_metrics_05, rf_metrics_07)
+cv_metrics_summary <- pivot_wider(data = cv_metrics_summary, names_from = .metric, values_from = .estimate)
+cv_metrics_summary$threshold <- as.numeric(cv_metrics_summary$threshold)
+cv_metrics_summary <- cv_metrics_summary %>% select(2:8)
+
+tree_cm_tidy_03 <- tidy(tree_cm_03)
+tree_cm_tidy_03 <- tree_cm_tidy_03 %>% mutate(model = "decision tree", threshold = "0.3")
+tree_cm_tidy_05 <- tidy(tree_cm_05)
+tree_cm_tidy_05 <- tree_cm_tidy_05 %>% mutate(model = "decision tree", threshold = "0.5")
+tree_cm_tidy_07 <- tidy(tree_cm_07)
+tree_cm_tidy_07 <- tree_cm_tidy_07 %>% mutate(model = "decision tree", threshold = "0.7")
+rf_cm_tidy_03 <- tidy(rf_cm_03)
+rf_cm_tidy_03 <- rf_cm_tidy_03 %>% mutate(model = "random forest", threshold = "0.3")
+rf_cm_tidy_05 <- tidy(rf_cm_05)
+rf_cm_tidy_05 <- rf_cm_tidy_05 %>% mutate(model = "random forest", threshold = "0.5")
+rf_cm_tidy_07 <- tidy(rf_cm_07)
+rf_cm_tidy_07 <- rf_cm_tidy_07 %>% mutate(model = "random forest", threshold = "0.7")
+cv_confusion_summary <- bind_rows(tree_cm_tidy_03, tree_cm_tidy_05, tree_cm_tidy_07, rf_cm_tidy_03, rf_cm_tidy_05, rf_cm_tidy_07)
+cv_confusion_summary$threshold <- as.numeric(cv_confusion_summary$threshold)
+cv_confusion_summary <- pivot_wider(data = cv_confusion_summary, names_from = name, values_from = value)
+names(cv_confusion_summary)[names(cv_confusion_summary) == "cell_1_1"] <- "TN"
+names(cv_confusion_summary)[names(cv_confusion_summary) == "cell_1_2"] <- "FN"
+names(cv_confusion_summary)[names(cv_confusion_summary) == "cell_2_1"] <- "FP"
+names(cv_confusion_summary)[names(cv_confusion_summary) == "cell_2_2"] <- "TP"
+cv_final_summary <- cv_metrics_summary %>% right_join(cv_confusion_summary, by = c("model", "threshold"))
+write.csv(cv_final_summary, file = "results/cv_final_summary.csv")
+cv_final_summary
+```
+
+## 5. Final test evaluation
+Both models were trained again using the full training set of 58 samples. The model parameters were kept the same as those used during cross-validation. Then, both models were evaluated on the test set of 21 samples which had not been used during training or model selection. The majority-class baseline was also evaluated on the same test set for comparison. The previously selected model (random forest) and threshold (0.5) were not changed based on the test results.
+
+When the ROC-AUC and PR-AUC values of both models were compared, the random forest achieved higher values for both metrics. The difference between the ROC-AUC values was larger than the difference between the PR-AUC values. Based on the ROC-AUC results, the random forest was better at distinguishing between NEG and BCR_ABL samples. However, the differences between the models were relatively small especially for PR-AUC. When these differences and the small test set of only 21 samples are considered, it cannot be concluded that the random forest is clearly superior to the decision tree.
+
+Although the random forest had higher ROC-AUC and PR-AUC values, both models showed the same performance metrics at the selected threshold of 0.5. In both models, 15 out of 21 samples were correctly classified resulting in an accuracy of 71.43%. 6 of the 10 actual BCR_ABL samples were correctly classified, while the remaining 4 were incorrectly classified as NEG. Therefore, the sensitivity was 60%. Similarly, 9 out of 11 NEG samples were correctly classified resulting in a specificity of 81.82%. 8 samples were classified as BCR_ABL and 6 of them actually belonged to this class. So, the precision was 75%. The F1 score was calculated as 0.6667 for both models. Based on these results, both models were better at correctly identifying NEG samples than BCR_ABL samples.
+
+The performance of both models was compared with the majority class baseline. Since NEG was the majority class in the training set, all test samples were classified as NEG by the baseline. Only 11 out of 21 samples were correctly classified resulting in an accuracy of 52.38%. None of the BCR_ABL samples were correctly identified by the baseline. Both the decision tree and random forest correctly classified four more samples than the baseline. The higher accuracy of both models suggests that gene expression data provides useful information for distinguishing between the two subtypes.
+
+Since the test set contains only 21 samples, a change in the prediction of a single sample changes the accuracy by approximately 4.76 percentage points. For example, the current accuracy is 71.43% (15/21), but it can decrease to 66.67% (14/21) or increase to 76.19% (16/21). Similarly, a change in the prediction of one actual positive sample changes the sensitivity by 10 percentage points. The current sensitivity is 60% (6/10), but it can decrease to 50% (5/10) or increase to 70% (7/10). These examples showed that even small changes in predictions can significantly affect performance metrics when the sample size is small. This effect can become greater with smaller sample sizes. So, both AUC and threshold-dependent metrics should be interpreted carefully and the results should not be generalized without further evaluation.
+
+When the cross-validation and test results were compared, both models showed lower ROC-AUC and accuracy values on the test set. The PR-AUC value increased slightly for the decision tree but decreased for the random forest. However, the random forest achieved higher ROC-AUC and PR-AUC values in both evaluations. While the random forest had a higher accuracy during cross-validation, both models achieved the same accuracy on the test set. These differences may be related to the small sample size and the use of different samples in the two evaluations. Despite these differences, the previously selected model and threshold were not changed.
+```{r}
+final_train <- train %>% select(2:27)
+final_train_tree <- rpart(subtype ~ ., data = final_train, method="class", control = rpart.control(minsplit = 10, minbucket = 5, cp = 0, xval = 0, maxdepth = 3))
+rpart.plot(final_train_tree, main = "Final Decision Tree for Genes")
+png(filename = "results/Final_tree_decision_train.png")
+rpart.plot(final_train_tree, main = "Final Decision Tree for Genes")
+dev.off()
+
+set.seed(42)
+final_train_randomForest <- randomForest(subtype ~ ., data = final_train, ntree = 500 ,mtry =5, nodesize = 5, replace = TRUE)
+plot(final_train_randomForest, main = "Final Random Forest OOB Error Rates")
+
+final_test <- test %>% select(2:27)
+final_test_tree_prob <- predict(final_train_tree, newdata = final_test,type = "prob")
+final_test_rf_prob <- predict(final_train_randomForest, newdata = final_test,type = "prob")
+final_test_tree_BCR <- final_test_tree_prob[ ,c("BCR_ABL")]
+final_test_rf_BCR <- final_test_rf_prob[ ,c("BCR_ABL")]
+between(final_test_tree_BCR, 0, 1)
+between(final_test_rf_BCR, 0, 1)
+test_prediction_table <- test %>% select(1:2) %>% mutate(tree_prob = final_test_tree_BCR, rf_prob = final_test_rf_BCR) %>% mutate(tree_pred_05 = ifelse(tree_prob >= 0.5, "BCR_ABL", "NEG"), rf_pred_05 = ifelse(rf_prob >= 0.5, "BCR_ABL", "NEG"), baseline_pred = "NEG")
+test_prediction_table[ ,5:7] <- lapply(test_prediction_table[ ,5:7], factor, levels = c("NEG", "BCR_ABL"))
+write.csv(test_prediction_table, file = "results/test_prediction_table.csv")
+
+test_roc_tree <- roc_curve(test_prediction_table, subtype, tree_prob, event_level="second")
+test_roc_rf <- roc_curve(test_prediction_table, subtype, rf_prob, event_level="second")
+test_roc_tree <- test_roc_tree %>% mutate(model = "decision tree")
+test_roc_rf <- test_roc_rf %>% mutate(model = "random forest")
+comb_roc_test <- bind_rows(test_roc_tree, test_roc_rf)
+ggplot(data = comb_roc_test, mapping = aes(x = (1-specificity), y= sensitivity))+
+  geom_path(aes(colour = model))+
+  geom_abline(intercept = 0, slope = 1)+
+  labs(title = "ROC Curve on The Test Set", x= "False Positive Rate (1-Specificity)", y= "True Positive Rate (Sensitivity)")+
+  theme_minimal()
+tree_roc_auc_test <- roc_auc(test_prediction_table, subtype, tree_prob ,event_level = "second")
+rf_roc_auc_test <- roc_auc(test_prediction_table, subtype, rf_prob ,event_level = "second")
+
+test_tree_pr <- pr_curve(test_prediction_table, subtype, tree_prob, event_level = "second")
+test_rf_pr <- pr_curve(test_prediction_table, subtype, rf_prob, event_level = "second")
+test_tree_pr <- test_tree_pr %>% mutate(model = "decision tree")
+test_rf_pr <- test_rf_pr %>% mutate(model = "random forest")
+comb_pr_test <- bind_rows(test_tree_pr, test_rf_pr)
+ggplot(data = comb_pr_test, mapping= aes(x =recall, y = precision))+
+  geom_path(aes(colour = model))+
+  labs(title = "Precision-Recall Curves on the Test Set", x = "recall", y ="precision")+
+  theme_minimal()
+test_tree_pr_auc <- pr_auc(test_prediction_table, subtype, tree_prob, event_level = "second")
+test_rf_pr_auc <- pr_auc(test_prediction_table, subtype, rf_prob, event_level = "second")
+
+test_tree_metrics <- multi_metric(test_prediction_table, subtype, estimate = tree_pred_05, event_level = "second") 
+test_tree_metrics <- test_tree_metrics %>% mutate(model = "decision tree")
+test_rf_metrics <- multi_metric(test_prediction_table, subtype, estimate = rf_pred_05, event_level = "second")
+test_rf_metrics <- test_rf_metrics %>% mutate(model = "random forest")
+test_baseline_accuracy <- accuracy(test_prediction_table, subtype, estimate = baseline_pred)
+test_baseline_accuracy <- test_baseline_accuracy %>% mutate(model = "baseline")
+test_final_summary <- bind_rows(test_tree_metrics, test_rf_metrics, test_baseline_accuracy)
+test_final_summary <- pivot_wider(data = test_final_summary, names_from = .metric, values_from = .estimate)
+test_final_summary <- test_final_summary %>% select(2:7)
+
+test_baseline_cm <- conf_mat(test_prediction_table, subtype, estimate = baseline_pred)
+test_baseline_cm
+test_tree_cm <- conf_mat(test_prediction_table, subtype, estimate = tree_pred_05)
+test_tree_cm
+test_rf_cm <- conf_mat(test_prediction_table, subtype, estimate = rf_pred_05)
+test_rf_cm
+test_tree_cm_tidy_05 <- tidy(test_tree_cm)
+test_tree_cm_tidy_05 <- test_tree_cm_tidy_05 %>% mutate(model = "decision tree")
+test_rf_cm_tidy_05 <- tidy(test_rf_cm)
+test_rf_cm_tidy_05 <- test_rf_cm_tidy_05 %>% mutate(model = "random forest")
+test_baseline_cm_05 <- tidy(test_baseline_cm)
+test_baseline_cm_05 <- test_baseline_cm_05 %>% mutate(model = "baseline")
+test_confusion_summary <- bind_rows(test_tree_cm_tidy_05, test_rf_cm_tidy_05, test_baseline_cm_05)
+test_confusion_summary <- pivot_wider(data = test_confusion_summary, names_from = name, values_from = value)
+names(test_confusion_summary)[names(test_confusion_summary) == "cell_1_1"] <- "TN"
+names(test_confusion_summary)[names(test_confusion_summary) == "cell_1_2"] <- "FN"
+names(test_confusion_summary)[names(test_confusion_summary) == "cell_2_1"] <- "FP"
+names(test_confusion_summary)[names(test_confusion_summary) == "cell_2_2"] <- "TP"
+comb_test_final_summary <- test_final_summary %>% right_join(test_confusion_summary, by = c("model"))
+
+tree_roc_auc_test <- tree_roc_auc_test %>% mutate(model = "decision tree")
+rf_roc_auc_test <- rf_roc_auc_test %>% mutate(model = "random forest")
+test_tree_pr_auc <- test_tree_pr_auc %>% mutate(model = "decision tree")
+test_rf_pr_auc <- test_rf_pr_auc %>% mutate(model = "random forest")
+test_auc_summary<- bind_rows(tree_roc_auc_test, rf_roc_auc_test, test_tree_pr_auc, test_rf_pr_auc)
+test_auc_summary <- pivot_wider(data = test_auc_summary, names_from =.metric, values_from = .estimate )
+test_auc_summary <- test_auc_summary %>% select(2:4)
+final_test_summary <- comb_test_final_summary %>% left_join(test_auc_summary, by = c("model"))
+final_test_summary
+write.csv(final_test_summary, file = "results/final_test_summary.csv")
+```
+
+## 6. Interpretation and limitations
+As shown by the cross-validation results, the random forest achieved higher values for both ROC-AUC and PR-AUC than the decision tree. These results suggest that the random forest was generally better at distinguishing between the two subtypes.
+
+At the selected threshold of 0.5, the random forest produced fewer false positives but more false negatives than the decision tree during cross-validation. However, both models produced the same number of errors on the test set. In both models, two NEG samples were incorrectly classified as BCR_ABL and four BCR_ABL samples were incorrectly classified as NEG. So, more false negatives than false positives were observed for both models on the test set.
+
+In general, fewer samples were classified as BCR_ABL as the threshold increased. This change was more noticeable in the random forest model. As the number of false positives decreased, the number of false negatives increased. Based on the cross-validation results, the random forest was more affected by threshold changes than the decision tree. For the decision tree, the same results were obtained at thresholds of 0.3 and 0.5.
+
+Before the test evaluation, priority was given to reducing false positives. Therefore, specificity was considered the most appropriate metric for this error preference. However, specificity does not take false negatives into account. A high specificity value alone does not mean that the model performs well. For this reason, specificity should be evaluated together with sensitivity. It is important to reduce false positives without missing too many actual positive samples.
+
+The random forest achieved higher ROC-AUC and PR-AUC values in both cross-validation and test evaluations. However, the difference between the models was limited at the selected threshold of 0.5. Both models achieved the same accuracy and F1 score on the test set. In addition, the small sample size and possible differences in performance across folds should be considered. Since the performance of each fold was not evaluated separately, it is difficult to determine how consistent this improvement was. So, although the random forest showed better AUC results, a clear improvement over the decision tree can not be concluded. Further evaluation with more samples would be needed.
+
+A high performance score on this dataset does not guarantee that the same performance will be achieved for patients from other hospitals. Patient characteristics, laboratory conditions, and gene expression measurements may differ between hospitals. In addition, the sample size in this study was small and all expression values had been normalized together before the training and test sets were created. Since no batch information was available, the effect of differences between measurement groups could not be evaluated. Therefore, the models should be evaluated using independent patient samples and a suitable preprocessing method for new samples before the results can be generalized.
+
+The models were trained to predict leukemia subtypes based on gene expression values. However, the fact that a gene is useful for prediction does not mean that it causes a particular subtype. The observed differences in gene expression may be a result of the disease or may be related to other biological factors. So, further experimental studies are needed to determine whether there is a causal relationship.
+
+## 7. Session Information
+```{r, warning=FALSE}
+sessionInfo()
+```
+
+## 8. Resources 
+
+1. https://www.geeksforgeeks.org/r-language/create-boxplot-of-multiple-column-values-using-ggplot2-in-r/ 
+
+2. https://www.youtube.com/watch?v=_nk-zQglcMU
+
+3. https://www.datanovia.com/learn/data-visualization/ggpubr/ggarrange 
+
+4. https://cran.r-project.org/web/packages/rpart/vignettes/longintro.pdf 
+
+5. https://statisticsglobe.com/exclude-specific-predictors-from-linear-regression-model-r 
+
+6. https://cran.r-project.org/web/packages/randomForest/randomForest.pdf 
+
+7. https://www.geeksforgeeks.org/r-language/check-if-a-numeric-value-falls-between-a-range-in-r-programming-between-function/ 
+
+8. https://www.geeksforgeeks.org/machine-learning/how-to-get-probabilities-from-classification-model-using-randomforest-package-in-r/ 
+
+9. https://r-statistics.co/caret-createDataPartition-in-R.html 
+
+10. https://stackoverflow.com/questions/61262807/stratified-k-fold-cross-validation-in-r 
+
+11. https://www.geeksforgeeks.org/r-language/count-number-of-list-elements-in-r/ 
+
+12. https://www.youtube.com/watch?v=gPTzYQcSesY 
+
+13. https://www.r-bloggers.com/2024/04/mastering-rows-selecting-by-index-in-r/ 
+
+14. https://statisticsglobe.com/combine-list-of-vectors-to-single-vector-in-r 
+
+15. https://stackoverflow.com/questions/27912800/check-whether-two-vectors-contain-the-same-unordered-elements-in-r 
+
+16. https://stackoverflow.com/questions/58583622/how-can-you-merge-data-frames-one-below-the-other-instead-of-next-to-each-other 
+
+17. https://www.r-bloggers.com/2024/10/how-to-loop-through-list-in-r-with-base-r-and-purrr-a-comprehensive-guide-for-beginners/
+
+18. https://www.r-bloggers.com/2024/11/how-to-compare-two-vectors-in-base-r-with-examples/  
+
+19. https://r-statistics.co/yardstick-roc_curve-in-R.html 
+
+20. https://www.r-bloggers.com/2012/03/simple-roc-plots-with-ggplot2-part-2/ 
+
+21. https://yardstick.tidymodels.org/reference/roc_curve.html 
+
+22. https://yardstick.tidymodels.org/reference/roc_auc.html 
+
+23. https://yardstick.tidymodels.org/reference/pr_curve.html 
+
+24. https://yardstick.tidymodels.org/reference/pr_auc.html  
+
+25. https://yardstick.tidymodels.org/reference/accuracy.html 
+
+26. https://yardstick.tidymodels.org/reference/f_meas.html
+
+27. https://yardstick.tidymodels.org/reference/conf_mat.html 
+
+28. https://yardstick.tidymodels.org/reference/metric_set.html 
+
+29. https://tidyr.tidyverse.org/reference/pivot_wider.html 
+
+30. https://stackoverflow.com/questions/6709151/how-do-i-combine-two-data-frames-based-on-two-columns 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
